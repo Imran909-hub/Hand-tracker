@@ -1,0 +1,192 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hand tracker</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 16px; background: #0f1417; color: #e8f0f2; font: 15px/1.5 system-ui, sans-serif; }
+  main { max-width: 960px; margin: 0 auto; }
+  h1 { font-size: 22px; margin: 0 0 12px; }
+  .bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 12px; }
+  button { font: inherit; padding: 8px 16px; border: 1px solid #3a4a52; border-radius: 6px; background: #1b252a; color: inherit; cursor: pointer; }
+  button:disabled { opacity: .5; cursor: default; }
+  #status { color: #9fb3bb; }
+  #stage { position: relative; background: #000; border-radius: 8px; overflow: hidden; aspect-ratio: 4 / 3; }
+  video, canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+  video, #overlay, #ink { transform: scaleX(-1); }
+  .hands { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px; margin-top: 12px; }
+  .card { background: #1b252a; border-radius: 8px; padding: 12px 16px; }
+  .gesture { font-size: 26px; font-weight: 600; }
+  .muted { color: #9fb3bb; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Hand tracker</h1>
+  <div class="bar">
+    <button id="start">Start camera</button>
+    <button id="clear">Clear drawing</button>
+    <span id="status" role="status">Camera is off.</span>
+  </div>
+  <div id="stage">
+    <video id="video" playsinline muted></video>
+    <canvas id="ink"></canvas>
+    <canvas id="overlay"></canvas>
+  </div>
+  <div class="hands" id="hands"></div>
+  <p class="muted">Try: open palm, fist, thumbs up or down, victory, pointing up, "I love you" sign, pinch, OK. Move your hand quickly to register a swipe. Pinch thumb and index finger to draw in the air. Video stays on your device.</p>
+</main>
+
+<script type="module">
+const VERSION = '0.10.14';
+const CDN = `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${VERSION}`;
+const MODEL = 'https://storage.googleapis.com/mediapipe-models/gesture_recognizer/gesture_recognizer/float16/1/gesture_recognizer.task';
+
+const $ = id => document.getElementById(id);
+const video = $('video'), overlay = $('overlay'), ink = $('ink');
+const octx = overlay.getContext('2d'), ictx = ink.getContext('2d');
+
+const NAMES = {
+  Open_Palm: 'Open palm', Closed_Fist: 'Fist', Thumb_Up: 'Thumbs up', Thumb_Down: 'Thumbs down',
+  Victory: 'Victory', Pointing_Up: 'Pointing up', ILoveYou: 'I love you'
+};
+const LINKS = [[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,11],[11,12],
+  [9,13],[13,14],[14,15],[15,16],[13,17],[17,18],[18,19],[19,20],[0,17]];
+const COLORS = ['#3ee6b0', '#ffb347'];
+
+let recognizer, lastTime = -1;
+const state = new Map(); // per hand: history, last swipe, pinch, pen position
+
+// Distance in pixels, so the frame's aspect ratio does not skew it
+const dist = (a, b) => Math.hypot((a.x - b.x) * overlay.width, (a.y - b.y) * overlay.height);
+
+function analyse(points, label, now) {
+  const s = state.get(label) ?? { history: [], swipe: '', swipeAt: 0, pinching: false, pen: null };
+  state.set(label, s);
+
+  const palm = dist(points[0], points[9]) || 1;
+  const pinchRatio = dist(points[4], points[8]) / palm;
+  // Two thresholds stop the pinch flickering on and off
+  s.pinching = pinchRatio < (s.pinching ? 0.45 : 0.3);
+  // A finger is extended when its tip is further from the wrist than its middle joint
+  const up = [[8,6],[12,10],[16,14],[20,18]].filter(([tip, joint]) => dist(points[tip], points[0]) > dist(points[joint], points[0]) * 1.15).length;
+  // A fist also brings thumb and index together, so require some distance from the wrist
+  if (dist(points[8], points[0]) < palm * 1.1) s.pinching = false;
+
+  // Movement of the palm centre over the last 250 ms, mirrored to match the screen
+  const c = { x: 1 - points[9].x, y: points[9].y, t: now };
+  s.history.push(c);
+  while (now - s.history[0].t > 250) s.history.shift();
+  const first = s.history[0];
+  const dt = (now - first.t) / 1000;
+  const dx = c.x - first.x, dy = c.y - first.y;
+  const speed = dt > 0.08 ? Math.hypot(dx, dy) / dt : 0;
+  let motion = 'Still';
+  if (speed > 0.15) motion = Math.abs(dx) > Math.abs(dy) ? (dx > 0 ? 'Moving right' : 'Moving left') : (dy > 0 ? 'Moving down' : 'Moving up');
+  if (speed > 1.2 && now - s.swipeAt > 600) {
+    s.swipe = motion.replace('Moving', 'Swipe');
+    s.swipeAt = now;
+  }
+  return { s, up, motion, pinchRatio };
+}
+
+function draw(points, color) {
+  const X = p => p.x * overlay.width, Y = p => p.y * overlay.height;
+  octx.strokeStyle = color; octx.fillStyle = '#fff'; octx.lineWidth = 3;
+  octx.beginPath();
+  for (const [a, b] of LINKS) { octx.moveTo(X(points[a]), Y(points[a])); octx.lineTo(X(points[b]), Y(points[b])); }
+  octx.stroke();
+  for (const p of points) { octx.beginPath(); octx.arc(X(p), Y(p), 4, 0, 7); octx.fill(); }
+}
+
+function paint(s, points, color) {
+  if (!s.pinching) { s.pen = null; return; }
+  const p = { x: (points[4].x + points[8].x) / 2 * ink.width, y: (points[4].y + points[8].y) / 2 * ink.height };
+  if (s.pen) {
+    ictx.strokeStyle = color; ictx.lineWidth = 6; ictx.lineCap = 'round';
+    ictx.beginPath(); ictx.moveTo(s.pen.x, s.pen.y); ictx.lineTo(p.x, p.y); ictx.stroke();
+  }
+  s.pen = p;
+}
+
+function card(label, gesture, detail) {
+  const el = document.createElement('div');
+  el.className = 'card';
+  for (const [cls, text] of [['muted', label], ['gesture', gesture], ['muted', detail]]) {
+    const line = document.createElement('div');
+    line.className = cls; line.textContent = text;
+    el.append(line);
+  }
+  return el;
+}
+
+function frame() {
+  requestAnimationFrame(frame);
+  if (video.currentTime === lastTime || video.readyState < 2) return;
+  lastTime = video.currentTime;
+  const now = performance.now();
+  const result = recognizer.recognizeForVideo(video, now);
+  octx.clearRect(0, 0, overlay.width, overlay.height);
+
+  const cards = [], seen = new Set();
+  result.landmarks.forEach((points, i) => {
+    // MediaPipe's handedness assumes a mirrored image; we feed it the raw one, so swap
+    const side = result.handednesses[i][0].categoryName === 'Left' ? 'Right' : 'Left';
+    const label = seen.has(side) ? side + ' 2' : side;
+    seen.add(label);
+    const color = COLORS[i % 2];
+    const { s, up, motion } = analyse(points, label, now);
+    draw(points, color);
+    paint(s, points, color);
+
+    const top = result.gestures[i]?.[0];
+    const okSign = s.pinching && up >= 3;
+    let gesture = 'Hand';
+    if (okSign) gesture = 'OK';
+    else if (s.pinching) gesture = 'Pinch';
+    else if (top && top.categoryName !== 'None') gesture = NAMES[top.categoryName] ?? top.categoryName;
+
+    const swipe = now - s.swipeAt < 1200 ? ` · ${s.swipe}` : '';
+    cards.push(card(`${label} hand`, gesture, `${motion}${swipe} · ${up} fingers up (thumb not counted)`));
+  });
+  for (const key of state.keys()) if (!seen.has(key)) state.delete(key);
+  $('hands').replaceChildren(...(cards.length ? cards : [card('No hand in view', '–', 'Hold your hand up to the camera.')]));
+}
+
+async function start() {
+  $('start').disabled = true;
+  let stream;
+  try {
+    $('status').textContent = 'Waiting for camera permission…';
+    stream = await navigator.mediaDevices.getUserMedia({ video: { width: 960, height: 720 }, audio: false });
+    $('status').textContent = 'Loading the hand model (needs internet)…';
+    const { FilesetResolver, GestureRecognizer } = await import(`${CDN}/vision_bundle.mjs`);
+    const files = await FilesetResolver.forVisionTasks(`${CDN}/wasm`);
+    recognizer = await GestureRecognizer.createFromOptions(files, {
+      baseOptions: { modelAssetPath: MODEL }, runningMode: 'VIDEO', numHands: 2
+    });
+    video.srcObject = stream;
+    await video.play();
+    overlay.width = ink.width = video.videoWidth;
+    overlay.height = ink.height = video.videoHeight;
+    $('stage').style.aspectRatio = `${video.videoWidth} / ${video.videoHeight}`;
+    $('status').textContent = 'Tracking.';
+    frame();
+  } catch (err) {
+    stream?.getTracks().forEach(t => t.stop());
+    $('start').disabled = false;
+    $('status').textContent = err.name === 'NotAllowedError'
+      ? 'Camera access was blocked. Allow it in your browser, then press Start again.'
+      : err.name === 'NotFoundError'
+      ? 'No camera found.'
+      : `Could not start: ${err.message}`;
+  }
+}
+
+$('start').addEventListener('click', start);
+$('clear').addEventListener('click', () => ictx.clearRect(0, 0, ink.width, ink.height));
+</script>
+</body>
+</html>
